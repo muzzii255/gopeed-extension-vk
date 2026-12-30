@@ -23,14 +23,48 @@ const headers = {
 
 const MAX_RETRIES = 3;
 
+// Gopeed only shows MessageError to the user; any other error is swallowed and
+// Gopeed falls back to downloading the page itself as an HTML file.
+export function userError(message) {
+  return typeof MessageError === 'function' ? new MessageError(message) : new Error(message);
+}
+
+export function extractVideoId(videoUrl) {
+  const match = videoUrl.match(/z=video(-?\d+_\d+)/) || videoUrl.match(/video(-?\d+_\d+)/);
+  return match ? match[1] : null;
+}
+
+// The download URL is signed for a Chrome user agent (srcAg=CHROME) and the CDN
+// answers 400 to anything else, so the download itself must send one too.
+export const downloadHeaders = {
+  'user-agent': headers['user-agent'],
+  referer: 'https://vk.com',
+};
+
+async function fetchPlayerParams(payload) {
+  const resp = await fetch('https://vk.com/al_video.php?act=show', {
+    method: 'POST',
+    headers: headers,
+    body: payload,
+  });
+  if (!resp.ok) return null;
+
+  let body;
+  try {
+    body = await resp.json();
+  } catch (e) {
+    return null;
+  }
+  const arr = body?.payload?.[1];
+  if (!Array.isArray(arr) || arr.length === 0) return null;
+  return arr[arr.length - 1]?.player?.params?.[0] || null;
+}
+
 export async function parseDownloadUrl(videoUrl, preferredQuality = '') {
-  const mainUrl = 'https://vk.com/al_video.php?act=show';
   const allQualities = ['url2160', 'url1440', 'url1080', 'url720', 'url480', 'url360', 'url240', 'url144'];
-  let videoId;
-  if (videoUrl.includes('?z=video')) {
-    videoId = videoUrl.match(/z=video([^&%]+)/)[1];
-  } else {
-    videoId = videoUrl.match(/video(-?\d+_\d+)/)[1];
+  const videoId = extractVideoId(videoUrl);
+  if (!videoId) {
+    throw userError('Invalid VK video URL. Could not find the video ID.');
   }
 
   var payload = `act=show&al=1&al_ad=0&autoplay=1&list=&module=group&screen=0&show_next=1&video=${videoId}&webcast=0`;
@@ -39,16 +73,10 @@ export async function parseDownloadUrl(videoUrl, preferredQuality = '') {
   let fileSize = 0;
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    const resp = await fetch(mainUrl, {
-      method: 'POST',
-      headers: headers,
-      body: payload,
-    });
+    const urlBody = await fetchPlayerParams(payload);
+    if (!urlBody) continue;
 
-    const body = await resp.json();
-    const arr = body['payload'][1];
-    const urlBody = arr[arr.length - 1]['player']['params'][0];
-
+    downloadLink = undefined;
     if (preferredQuality) {
       const preferredKey = `url${preferredQuality}`;
       if (urlBody[preferredKey] && urlBody[preferredKey] !== '') {
@@ -65,19 +93,11 @@ export async function parseDownloadUrl(videoUrl, preferredQuality = '') {
       }
     }
 
-    if (!downloadLink) {
-      if (attempt < MAX_RETRIES) {
-        continue;
-      }
-      break;
-    }
+    if (!downloadLink) continue;
 
     const headResp = await fetch(downloadLink, {
       method: 'HEAD',
-      headers: {
-        'user-agent': headers['user-agent'],
-        referer: 'https://vk.com',
-      },
+      headers: downloadHeaders,
     });
     const contentLength = headResp.headers.get('content-length');
     if (contentLength) {
@@ -87,6 +107,10 @@ export async function parseDownloadUrl(videoUrl, preferredQuality = '') {
     if (fileSize > 0) {
       break;
     }
+  }
+
+  if (!downloadLink) {
+    throw userError('Could not get a download link for this VK video. It may be private, deleted or require login.');
   }
 
   var filename = videoId + '.mp4';
